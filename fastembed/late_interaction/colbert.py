@@ -331,9 +331,11 @@ class Colbert(LateInteractionTextEmbeddingBase, OnnxTextModel[NumpyArray]):
 
         if (
             batch_size == 1
-            or type(self).tokenize is not Colbert.tokenize
-            or type(self)._tokenize_query is not Colbert._tokenize_query
-            or type(self).onnx_embed is not OnnxTextModel.onnx_embed
+            or getattr(self.tokenize, "__func__", None) is not Colbert.tokenize
+            or getattr(self._tokenize_query, "__func__", None) is not Colbert._tokenize_query
+            or getattr(self.onnx_embed, "__func__", None) is not OnnxTextModel.onnx_embed
+            or self.query_tokenizer is None
+            or self.query_tokenizer.padding is None
         ):
             for text in query:
                 yield from self._post_process_onnx_output(

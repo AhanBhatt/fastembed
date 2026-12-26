@@ -560,3 +560,25 @@ def test_colbert_query_batch_respects_tokenizer_override() -> None:
     actual = list(model.query_embed(queries, batch_size=2))
     for result, reference in zip(actual, expected, strict=True):
         np.testing.assert_allclose(result, reference, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("method", ["tokenize", "_tokenize_query", "onnx_embed"])
+def test_colbert_query_batch_respects_instance_override(model_cache, method) -> None:
+    with (
+        model_cache("answerdotai/answerai-colbert-small-v1") as model,
+        patch.object(model.model, method, wraps=getattr(model.model, method)) as override,
+    ):
+        queries = ["first", "second"]
+        list(model.query_embed(queries, batch_size=2))
+        assert override.call_count == len(queries)
+
+
+def test_colbert_query_batch_without_padding() -> None:
+    model = Colbert("answerdotai/answerai-colbert-small-v1", threads=1, cuda=False)
+    assert model.query_tokenizer is not None
+    model.query_tokenizer.no_padding()
+    queries = ["first", "a longer query"]
+    expected = list(model.query_embed(queries))
+    actual = list(model.query_embed(queries, batch_size=2))
+    for result, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(result, reference, atol=1e-5, rtol=1e-4)
