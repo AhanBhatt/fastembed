@@ -266,6 +266,38 @@ def test_batch_inference_size_same_as_single_inference(model_cache, model_name: 
         assert len(result[0]) == len(result_2[0])
 
 
+def test_colbert_query_batch_preserves_maxsim(model_cache, monkeypatch) -> None:
+    with model_cache("answerdotai/answerai-colbert-small-v1") as model:
+        passages = [
+            "A lunar eclipse occurs when Earth blocks sunlight from reaching the Moon.",
+            "Bread dough rises as yeast produces carbon dioxide.",
+            "Migratory birds navigate using Earth's magnetic field.",
+        ]
+        queries = ["lunar eclipse", "migratory birds " * 20, "why bread rises"]
+        documents = list(model.embed(passages))
+        serial = list(model.query_embed(queries))
+
+        batch_sizes = []
+        run_model = model.model._run_model
+
+        def record_batch(onnx_input, **kwargs):
+            batch_sizes.append(len(onnx_input["input_ids"]))
+            return run_model(onnx_input, **kwargs)
+
+        monkeypatch.setattr(model.model, "_run_model", record_batch)
+        batched = list(model.query_embed(iter(queries), batch_size=len(queries)))
+        assert sorted(batch_sizes) == [1, 2]
+
+        def maxsim(query):
+            return np.array([(query @ doc.T).max(axis=1).sum() for doc in documents])
+
+        for result, reference in zip(batched, serial, strict=True):
+            np.testing.assert_allclose(result, reference, atol=1e-5, rtol=1e-4)
+            actual, expected = maxsim(result), maxsim(reference)
+            np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-4)
+            np.testing.assert_array_equal(np.argsort(-actual), np.argsort(-expected))
+
+
 @pytest.mark.parametrize("model_name", ["answerdotai/answerai-colbert-small-v1"])
 def test_single_embedding(model_cache, model_name: str):
     is_ci = os.getenv("CI")
