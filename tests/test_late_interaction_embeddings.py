@@ -1,11 +1,13 @@
 import json
 import os
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from tokenizers import Tokenizer, models
 
+from fastembed.late_interaction.colbert import Colbert
 from fastembed.late_interaction.late_interaction_text_embedding import (
     LateInteractionTextEmbedding,
 )
@@ -452,3 +454,77 @@ def test_colbert_keeps_truncation_direction(tmp_path) -> None:
 
     assert model.tokenizer.truncation["direction"] == "left"
     assert model.query_tokenizer.truncation["direction"] == "left"
+
+
+def test_colbert_query_batching(model_cache) -> None:
+    with model_cache("answerdotai/answerai-colbert-small-v1") as model:
+        queries = ["hello", "token " * 45, "world", "token " * 600, "hello", ""]
+        reference = list(model.query_embed(queries))
+        with patch.object(model.model, "_run_model", wraps=model.model._run_model) as run:
+            actual = list(model.query_embed(iter(queries), batch_size=len(queries)))
+            assert run.call_count == len({len(row) for row in reference}) == 3
+        for result, expected in zip(actual, reference, strict=True):
+            assert result.dtype == expected.dtype == np.float32
+            np.testing.assert_allclose(result, expected, atol=1e-5, rtol=1e-4)
+
+        stream = iter(queries)
+        first = next(iter(model.query_embed(stream)))
+        assert next(stream) == queries[1]
+        np.testing.assert_allclose(first, reference[0], atol=1e-5, rtol=1e-4)
+        assert list(model.query_embed([], batch_size=4)) == []
+        (single,) = model.query_embed("hello", batch_size=4)
+        np.testing.assert_allclose(single, reference[0], atol=1e-5, rtol=1e-4)
+
+
+def test_colbert_query_batch_is_bounded(model_cache, monkeypatch) -> None:
+    with model_cache("answerdotai/answerai-colbert-small-v1") as model:
+        consumed = []
+
+        def queries():
+            for query in ["hello"] * 32 + ["next"]:
+                consumed.append(query)
+                yield query
+
+        with patch.object(model.model, "_run_model", wraps=model.model._run_model) as run:
+            results = iter(model.query_embed(queries(), batch_size=32))
+            next(results)
+            assert run.call_count == 1
+            inputs = run.call_args.kwargs["onnx_input"]
+            assert inputs["input_ids"].shape == (32, 32)
+            assert np.all(inputs["input_ids"][:, 1] == model.model.QUERY_MARKER_TOKEN_ID)
+            assert np.all(inputs["attention_mask"][:, 1] == 1)
+            assert np.all(inputs["attention_mask"][:, -1] == 0)
+            assert len(consumed) == 32
+            assert len(list(results)) == 32
+            assert run.call_count == 2
+
+        monkeypatch.setattr(model.model, "_max_batch_tokens", 63)
+        with patch.object(model.model, "_run_model", wraps=model.model._run_model) as run:
+            results = iter(model.query_embed(["a", "token " * 45, "b", "c"], batch_size=4))
+            next(results)
+            next(results)
+            assert run.call_count == 2
+            assert len(list(results)) == 2
+            assert run.call_count == 4
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, False, 1.5])
+def test_invalid_query_batch_size(model_cache, batch_size) -> None:
+    with (
+        model_cache("answerdotai/answerai-colbert-small-v1") as model,
+        pytest.raises(ValueError, match="batch_size"),
+    ):
+        list(model.query_embed(["hello"], batch_size=batch_size))
+
+
+def test_colbert_query_batch_respects_tokenizer_override() -> None:
+    class PrefixedColbert(Colbert):
+        def _tokenize_query(self, query):
+            return super()._tokenize_query("prefix " + query)
+
+    model = PrefixedColbert("answerdotai/answerai-colbert-small-v1", threads=1, cuda=False)
+    queries = ["first", "second"]
+    expected = list(model.query_embed(queries))
+    actual = list(model.query_embed(queries, batch_size=2))
+    for result, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(result, reference, atol=1e-5, rtol=1e-4)

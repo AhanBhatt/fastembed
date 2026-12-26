@@ -153,6 +153,8 @@ class LateInteractionTextEmbedding(LateInteractionTextEmbeddingBase):
 
         Args:
             query (Union[str, Iterable[str]]): The query to embed, or an iterable e.g. list of queries.
+            batch_size (int, optional): For ColBERT, group queries of equal token length within
+                each batch for inference. Defaults to 1 to stream one query at a time.
 
         Returns:
             Iterable[NdArray]: The embeddings.
